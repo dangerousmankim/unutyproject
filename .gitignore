@@ -112,3 +112,12 @@ InitTestScene*.unity*
 
 # Auto-generated cache in Assets folder
 /[Aa]ssets/[Ss]ceneDependencyCache*
+
+# macOS Finder metadata
+.DS_Store
+
+# Unused >100MB files exceeding GitHub single-file size limit (without Git LFS)
+Assets/Serrage_CGArt/ShooterWeaponSet/Resource/AdditionalFiles/HDRI/MuirWoodWhiteBalanced.exr
+Assets/Serrage_CGArt/ShooterWeaponSet/Resource/AdditionalFiles/HDRI/MuirWoodWhiteBalanced.exr.meta
+Assets/Serrage_CGArt/ShooterWeaponSet/Resource/WEAPON/AR/SCAR_L/Materials/Texture/WeaponUpdAtlas_Albedo.psd
+Assets/Serrage_CGArt/ShooterWeaponSet/Resource/WEAPON/AR/SCAR_L/Materials/Texture/WeaponUpdAtlas_Albedo.psd.meta
