@@ -15,6 +15,20 @@ using UnityEngine.InputSystem;
 [RequireComponent(typeof(PlayerControllers.FPP_PlayerController))]
 public class VlmTacticalSystem : MonoBehaviour
 {
+    public static VlmTacticalSystem Instance { get; private set; }
+    public static bool IsReportOpen => Instance != null && Instance._aarVisible;
+
+    public static bool TryCloseReport()
+    {
+        if (Instance == null || !Instance._aarVisible) return false;
+        Instance._aarVisible = false;
+        return true;
+    }
+
+    public static void CloseReportIfOpen()
+    {
+        if (Instance != null) Instance._aarVisible = false;
+    }
     [Header("--- [VLM 전술 시스템] ---")]
     public bool enableBodycamReport = true;
     public bool enableCctvOperator = true;
@@ -27,9 +41,25 @@ public class VlmTacticalSystem : MonoBehaviour
     private PlayerControllers.FPP_PlayerController _pc;
     private VlmClient _vlm;
 
-    // 무전 로그
-    private struct RadioLine { public string speaker; public string text; public float time; public Color color; }
+    // 플레이어 1인칭 대사(적 사살 시) 및 수동 VLM 무전 응답 -> 중앙 하단 자막 표시
+    private struct RadioLine { public string speaker; public string text; public float time; public float duration; public Color color; }
     private readonly List<RadioLine> _radio = new List<RadioLine>();
+    private static readonly string[] PlayerHeadshotLines = new string[]
+    {
+        "용의자 사살. 반응 없음.",
+        "다운. 움직임 없다.",
+        "확실히 갔다. 시야 유지.",
+        "타겟 다운."
+    };
+    private static readonly string[] PlayerKillLines = new string[]
+    {
+        "용의자 다운.",
+        "하나 눕혔다.",
+        "쓰러졌다. 반대쪽 본다.",
+        "교전 종료. 잔여 인원 확인.",
+        "처리 완료. 이동."
+    };
+    private int _killLineIdx;
     private bool _bodycamPending;
     private float _nextBodycamTime;
 
@@ -53,6 +83,7 @@ public class VlmTacticalSystem : MonoBehaviour
 
     private void Start()
     {
+        Instance = this;
         _pc = GetComponent<PlayerControllers.FPP_PlayerController>();
         _vlm = VlmClient.GetOrCreate();
         _missionStartTime = Time.time;
@@ -60,15 +91,11 @@ public class VlmTacticalSystem : MonoBehaviour
         TargetDummy.Neutralized += OnSuspectNeutralized;
         _pc.Damaged += OnPlayerDamaged;
         _pc.Died += OnPlayerDied;
-
-        AddRadio("시스템", _vlm.IsOnline
-            ? $"VLM 전술 링크 연결됨 ({_vlm.model}).  [T] 현장보고  [Tab] CCTV  [P] 작전보고서"
-            : "VLM 오프라인(API 키 없음) - 시뮬레이션 모드.  [T] 현장보고  [Tab] CCTV  [P] 작전보고서",
-            new Color(0.6f, 0.85f, 1f));
     }
 
     private void OnDestroy()
     {
+        if (Instance == this) Instance = null;
         TargetDummy.Neutralized -= OnSuspectNeutralized;
         if (_pc != null)
         {
@@ -79,32 +106,42 @@ public class VlmTacticalSystem : MonoBehaviour
 
     private void Update()
     {
-        bool tPressed = false, tabPressed = false, pPressed = false;
+        if (GameOpeningMenu.IsMenuOpen) return;
+
+        bool tPressed = false, tabPressed = false, reportTogglePressed = false, closePressed = false;
 #if ENABLE_INPUT_SYSTEM
         if (Keyboard.current != null)
         {
             tPressed = Keyboard.current.tKey.wasPressedThisFrame;
             tabPressed = Keyboard.current.tabKey.wasPressedThisFrame;
-            pPressed = Keyboard.current.pKey.wasPressedThisFrame;
+            reportTogglePressed = Keyboard.current.pKey.wasPressedThisFrame || Keyboard.current.iKey.wasPressedThisFrame;
+            closePressed = Keyboard.current.escapeKey.wasPressedThisFrame;
         }
 #else
         tPressed = Input.GetKeyDown(KeyCode.T);
         tabPressed = Input.GetKeyDown(KeyCode.Tab);
-        pPressed = Input.GetKeyDown(KeyCode.P);
+        reportTogglePressed = Input.GetKeyDown(KeyCode.P) || Input.GetKeyDown(KeyCode.I);
+        closePressed = Input.GetKeyDown(KeyCode.Escape);
 #endif
+
+        if (_aarVisible && closePressed)
+        {
+            _aarVisible = false;
+            return;
+        }
 
         if (tPressed && enableBodycamReport && !_pc.isDead) RequestBodycamReport();
         if (tabPressed && enableCctvOperator && !_pc.isDead) RequestCctvBriefing();
-        if (pPressed && enableAfterActionReport)
+        if (reportTogglePressed && enableAfterActionReport)
         {
             if (_aarVisible) _aarVisible = false;
             else RequestAfterActionReport();
         }
 
-        // 오래된 무전 정리
+        // 오래된 자막 정리
         for (int i = _radio.Count - 1; i >= 0; i--)
         {
-            if (Time.time - _radio[i].time > 14f) _radio.RemoveAt(i);
+            if (Time.time - _radio[i].time > _radio[i].duration) _radio.RemoveAt(i);
         }
     }
 
@@ -112,9 +149,9 @@ public class VlmTacticalSystem : MonoBehaviour
     // 기능 1: 바디캠 현장 보고 → 지휘본부(TOC)
     // ==================================================================
     private const string BodycamPrompt =
-        "너는 SWAT 작전의 지휘본부(TOC) 통제관이다. 첨부 이미지는 지하철 터널/실내를 수색 중인 현장 요원의 바디캠 1인칭 화면이다. " +
+        "너는 SWAT 작전의 지휘본부(TOC) 통제관이다. 첨부 이미지는 SF 창고 시설(SciFi Warehouse) 및 실내 복도를 수색 중인 현장 요원의 바디캠 1인칭 화면이다. " +
         "화면 아래쪽 총(SCAR-L)은 요원 자신의 무기다. 다른 사람 형태의 마네킹(빨강/노랑 등 색상)은 무장 용의자이며, 쓰러져 있으면 제압된 것이다.\n" +
-        "화면에서 보이는 위협(용의자 수, 위치, 무장 여부, 제압 여부), 지형(문, 코너, 복도, 계단 등)을 분석해서 " +
+        "화면에서 보이는 위협(용의자 수, 위치, 무장 여부, 제압 여부), 지형(선반, 상자, 캣워크, 문, 코너, 복도 등)을 분석해서 " +
         "실제 경찰 무전처럼 짧고 단호한 한국어 무전 지시를 2문장 이내로 출력해라. 보이지 않는 것을 지어내지 마라. " +
         "형식: \"TOC, 수신. ...\"";
 
@@ -167,9 +204,9 @@ public class VlmTacticalSystem : MonoBehaviour
     // 기능 4: CCTV 오퍼레이터
     // ==================================================================
     private const string CctvPrompt =
-        "너는 작전 지원 오퍼레이터다. 첨부 이미지는 지하철 시설 천장 CCTV 화면으로, 현장 요원(흰색 마네킹, 총 소지) 앞쪽 공간을 비추고 있다. " +
+        "너는 작전 지원 오퍼레이터다. 첨부 이미지는 SF 창고 시설 천장 CCTV 화면으로, 현장 요원(흰색 마네킹, 총 소지) 앞쪽 공간을 비추고 있다. " +
         "다른 색상의 마네킹은 무장 용의자이고 쓰러져 있으면 제압된 것이다.\n" +
-        "요원에게 무전으로 브리핑해라: 용의자 유무/수/대략 위치(왼쪽, 오른쪽, 안쪽, 문 근처 등), 매복 가능 지점, 진입 권고. " +
+        "요원에게 무전으로 브리핑해라: 용의자 유무/수/대략 위치(왼쪽, 오른쪽, 선반 뒤, 캣워크, 안쪽, 문 근처 등), 매복 가능 지점, 진입 권고. " +
         "한국어 2~3문장, 간결하게. 보이지 않는 것을 지어내지 말고, 화면이 어두워 판단이 어려우면 그렇게 말해라.";
 
     private void RequestCctvBriefing()
@@ -255,7 +292,26 @@ public class VlmTacticalSystem : MonoBehaviour
         _kills++;
         if (headshot) _headshotKills++;
         TakeSnapshot(headshot ? "용의자 헤드샷 제압 직후" : "용의자 제압 직후 (몸통 사격)");
-        AddRadio("TOC", headshot ? "용의자 제압 확인, 깔끔한 처리다." : "용의자 제압 확인. 계속 수색하라.", new Color(1f, 0.85f, 0.35f));
+
+        // 적 사살 시에만 내 캐릭터 1인칭 시점 대사를 중앙 하단에 출력
+        AimLabBootstrap spawner = FindFirstObjectByType<AimLabBootstrap>();
+        bool willClearNow = spawner != null && (spawner.IsMissionCleared || spawner.RemainingTargets <= 0);
+        string line;
+        if (willClearNow)
+        {
+            line = "전 구역 이상 없음. 클리어.";
+        }
+        else if (headshot)
+        {
+            line = PlayerHeadshotLines[_killLineIdx % PlayerHeadshotLines.Length];
+            _killLineIdx++;
+        }
+        else
+        {
+            line = PlayerKillLines[_killLineIdx % PlayerKillLines.Length];
+            _killLineIdx++;
+        }
+        ShowSubtitle("", line, new Color(0.92f, 0.94f, 0.93f), 3.0f);
     }
 
     private void OnPlayerDamaged(int amount)
@@ -271,7 +327,10 @@ public class VlmTacticalSystem : MonoBehaviour
     private void OnPlayerDied()
     {
         TakeSnapshot("요원 사망 순간");
-        AddRadio("TOC", "요원 응답 없음! 요원 다운!", new Color(1f, 0.4f, 0.35f));
+    }
+
+    public void OpenAfterActionReport()
+    {
         if (enableAfterActionReport) RequestAfterActionReport();
     }
 
@@ -312,7 +371,7 @@ public class VlmTacticalSystem : MonoBehaviour
         }
 
         StringBuilder prompt = new StringBuilder();
-        prompt.AppendLine("너는 SWAT 전술 교관이다. 지하철 시설 CQB(근접전투) 작전을 마친 요원의 작전 결과 보고서(After Action Report)를 작성해라.");
+        prompt.AppendLine("너는 SWAT 전술 교관이다. SF 창고 시설(SciFi Warehouse) CQB(근접전투) 작전을 마친 요원의 작전 결과 보고서(After Action Report)를 작성해라.");
         prompt.AppendLine("첨부 이미지는 작전 중 주요 순간의 요원 바디캠 스냅샷이며, 순서대로 다음 상황이다:");
         if (_snapshots.Count == 0) prompt.AppendLine("(스냅샷 없음)");
         for (int i = 0; i < _snapshots.Count; i++)
@@ -360,9 +419,14 @@ public class VlmTacticalSystem : MonoBehaviour
     // ==================================================================
     private void AddRadio(string speaker, string text, Color color)
     {
-        _radio.Add(new RadioLine { speaker = speaker, text = text, time = Time.time, color = color });
-        while (_radio.Count > 6) _radio.RemoveAt(0);
-        Debug.Log($"[무전] {speaker}: {text}");
+        ShowSubtitle(speaker, text, color, 6.5f);
+    }
+
+    private void ShowSubtitle(string speaker, string text, Color color, float duration)
+    {
+        _radio.Clear();
+        _radio.Add(new RadioLine { speaker = speaker, text = text, time = Time.time, duration = duration, color = color });
+        Debug.Log(string.IsNullOrEmpty(speaker) ? $"[대사] {text}" : $"[무전] {speaker}: {text}");
     }
 
     private static bool IsVisibleFrom(Vector3 eye, Camera cam, Vector3 target, Transform targetRoot)
@@ -384,82 +448,112 @@ public class VlmTacticalSystem : MonoBehaviour
 
     private void OnGUI()
     {
+        if (GameOpeningMenu.IsMenuOpen) return;
+
         float sw = Screen.width;
         float sh = Screen.height;
 
-        // --- 무전 로그 (좌측 상단) ---
-        GUIStyle radioStyle = new GUIStyle(GUI.skin.label) { fontSize = 13, wordWrap = true, richText = false };
-        float boxW = Mathf.Min(520f, sw * 0.42f);
-        float y = 14f;
-        for (int i = 0; i < _radio.Count; i++)
+        // --- 캐릭터 1인칭 대사 / 무전 자막 (중앙 하단 둥근 글래스 필) ---
+        if (_radio.Count > 0)
         {
-            RadioLine line = _radio[i];
+            RadioLine line = _radio[_radio.Count - 1];
             float age = Time.time - line.time;
-            float alpha = Mathf.Clamp01((14f - age) / 2f);
-            string msg = $"[{line.speaker}] {line.text}";
-            float h = radioStyle.CalcHeight(new GUIContent(msg), boxW - 16f) + 6f;
+            float alpha = Mathf.Clamp01((line.duration - age) / 0.7f);
+            string msg = string.IsNullOrEmpty(line.speaker) ? line.text : $"[{line.speaker}] {line.text}";
 
-            GUI.color = new Color(0f, 0f, 0f, 0.55f * alpha);
-            GUI.DrawTexture(new Rect(12f, y, boxW, h), Texture2D.whiteTexture);
-            GUI.color = new Color(line.color.r, line.color.g, line.color.b, alpha);
-            GUI.DrawTexture(new Rect(12f, y, 3f, h), Texture2D.whiteTexture);
-            radioStyle.normal.textColor = new Color(line.color.r, line.color.g, line.color.b, alpha);
-            GUI.color = Color.white;
-            GUI.Label(new Rect(20f, y + 3f, boxW - 16f, h), msg, radioStyle);
-            y += h + 4f;
+            GUIStyle subStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 14,
+                fontStyle = FontStyle.Normal,
+                wordWrap = true,
+                alignment = TextAnchor.MiddleCenter
+            };
+
+            float maxBoxW = Mathf.Min(460f, sw - 460f);
+            if (maxBoxW < 220f) maxBoxW = Mathf.Min(400f, sw * 0.6f);
+            float measuredW = Mathf.Min(maxBoxW, subStyle.CalcSize(new GUIContent(msg)).x + 34f);
+            float h = subStyle.CalcHeight(new GUIContent(msg), measuredW - 24f) + 14f;
+            float x = (sw - measuredW) * 0.5f;
+            float y = sh - h - 26f;
+
+            TacticalUiSkin.DrawGlassPanel(
+                new Rect(x, y, measuredW, h),
+                new Color(0.04f, 0.06f, 0.08f, 0.72f * alpha),
+                new Color(1f, 1f, 1f, 0.10f * alpha),
+                false);
+            TacticalUiSkin.DrawShadowLabel(
+                new Rect(x + 12f, y + 4f, measuredW - 24f, h - 8f),
+                msg,
+                subStyle,
+                new Color(line.color.r, line.color.g, line.color.b, alpha));
         }
 
         if (_bodycamPending || _cctvPending)
         {
-            GUI.color = new Color(1f, 1f, 1f, 0.6f + Mathf.Sin(Time.time * 8f) * 0.3f);
-            GUI.Label(new Rect(16f, y, 300f, 20f), "■ 무전 수신 대기 중...");
+            GUIStyle waitStyle = new GUIStyle(GUI.skin.label) { fontSize = 12, alignment = TextAnchor.MiddleCenter };
+            TacticalUiSkin.DrawShadowLabel(
+                new Rect((sw - 220f) * 0.5f, sh - 86f, 220f, 20f),
+                "무전 수신 중...",
+                waitStyle,
+                new Color(0.80f, 0.92f, 0.90f, 0.55f + Mathf.Sin(Time.time * 8f) * 0.35f));
         }
 
-        // --- CCTV 미리보기 (우측 상단) ---
+        // --- CCTV 미리보기 (우측 상단 둥근 글래스 프레임) ---
         if (_cctvPreview != null && Time.time < _cctvShowUntil)
         {
-            float pw = Mathf.Min(384f, sw * 0.3f);
+            float pw = Mathf.Min(340f, sw * 0.28f);
             float ph = pw * _cctvPreview.height / _cctvPreview.width;
-            Rect pr = new Rect(sw - pw - 16f, 16f, pw, ph);
-            GUI.color = new Color(0f, 0f, 0f, 0.8f);
-            GUI.DrawTexture(new Rect(pr.x - 3f, pr.y - 3f, pr.width + 6f, pr.height + 24f), Texture2D.whiteTexture);
-            GUI.color = new Color(0.75f, 1f, 0.8f, 1f); // 감시카메라 느낌의 녹색 톤
+            Rect frame = new Rect(sw - pw - 26f, 90f, pw + 12f, ph + 30f);
+            Rect pr = new Rect(frame.x + 6f, frame.y + 6f, pw, ph);
+
+            TacticalUiSkin.DrawGlassPanel(frame, TacticalUiSkin.GlassDeep, TacticalUiSkin.RimSubtle);
+            GUI.color = new Color(0.78f, 0.98f, 0.84f, 1f);
             GUI.DrawTexture(pr, _cctvPreview);
-            GUI.color = new Color(1f, 0.25f, 0.25f, Mathf.Repeat(Time.time, 1f) < 0.5f ? 1f : 0.2f);
-            GUI.Label(new Rect(pr.x + 6f, pr.y + 4f, 80f, 18f), "● REC");
-            GUI.color = Color.white;
-            GUI.Label(new Rect(pr.x, pr.yMax + 2f, pr.width, 18f), $"CCTV-{Mathf.Abs(Mathf.RoundToInt(transform.position.z)):000}  {System.DateTime.Now:HH:mm:ss}");
+
+            float recAlpha = Mathf.Repeat(Time.time, 1f) < 0.55f ? 1f : 0.25f;
+            GUIStyle recStyle = new GUIStyle(GUI.skin.label) { fontSize = 11, fontStyle = FontStyle.Bold };
+            TacticalUiSkin.DrawShadowLabel(new Rect(pr.x + 8f, pr.y + 5f, 70f, 18f), "● REC", recStyle, new Color(0.95f, 0.28f, 0.28f, recAlpha));
+
+            GUIStyle metaStyle = new GUIStyle(GUI.skin.label) { fontSize = 11 };
+            TacticalUiSkin.DrawShadowLabel(new Rect(pr.x + 2f, pr.yMax + 4f, pr.width, 18f),
+                $"CAM-{Mathf.Abs(Mathf.RoundToInt(transform.position.z)):000}   {System.DateTime.Now:HH:mm:ss}",
+                metaStyle, TacticalUiSkin.TextMuted);
         }
 
-        // --- 작전 결과 보고서 패널 (중앙) ---
+        // --- 작전 결과 보고서 패널 (중앙 둥근 글래스 카드) ---
         if (_aarVisible)
         {
-            float w = Mathf.Min(720f, sw * 0.8f);
-            float h = Mathf.Min(520f, sh * 0.78f);
+            float w = Mathf.Min(680f, sw * 0.80f);
+            float h = Mathf.Min(500f, sh * 0.78f);
             Rect r = new Rect((sw - w) * 0.5f, (sh - h) * 0.5f, w, h);
-            GUI.color = new Color(0.02f, 0.03f, 0.04f, 0.93f);
-            GUI.DrawTexture(r, Texture2D.whiteTexture);
-            GUI.color = new Color(1f, 0.8f, 0.3f, 1f);
-            GUI.DrawTexture(new Rect(r.x, r.y, r.width, 3f), Texture2D.whiteTexture);
+            TacticalUiSkin.DrawGlassPanel(r, TacticalUiSkin.GlassDeep, new Color(0.94f, 0.71f, 0.28f, 0.35f));
 
-            GUIStyle title = new GUIStyle(GUI.skin.label) { fontSize = 20, fontStyle = FontStyle.Bold };
-            title.normal.textColor = new Color(1f, 0.85f, 0.4f);
+            GUIStyle title = new GUIStyle(GUI.skin.label) { fontSize = 18, fontStyle = FontStyle.Bold };
+            TacticalUiSkin.DrawShadowLabel(new Rect(r.x + 24f, r.y + 16f, r.width - 48f, 28f),
+                "AFTER ACTION REPORT" + (_aarPending ? "   (분석 중...)" : ""), title, TacticalUiSkin.AccentAmber);
+
+            GUI.color = new Color(1f, 1f, 1f, 0.09f);
+            GUI.DrawTexture(new Rect(r.x + 24f, r.y + 48f, r.width - 48f, 1f), Texture2D.whiteTexture);
             GUI.color = Color.white;
-            GUI.Label(new Rect(r.x + 18f, r.y + 12f, r.width - 36f, 30f),
-                "AFTER ACTION REPORT  /  작전 결과 보고서" + (_aarPending ? "  (분석 중...)" : ""), title);
 
             GUIStyle body = new GUIStyle(GUI.skin.label) { fontSize = 14, wordWrap = true };
-            body.normal.textColor = new Color(0.92f, 0.94f, 0.92f);
-            Rect view = new Rect(r.x + 18f, r.y + 50f, r.width - 36f, r.height - 90f);
-            float contentH = body.CalcHeight(new GUIContent(_aarText), view.width - 20f) + 10f;
+            body.normal.textColor = TacticalUiSkin.TextPrimary;
+            Rect view = new Rect(r.x + 24f, r.y + 58f, r.width - 48f, r.height - 102f);
+            float contentH = body.CalcHeight(new GUIContent(_aarText), view.width - 20f) + 12f;
             _aarScroll = GUI.BeginScrollView(view, _aarScroll, new Rect(0f, 0f, view.width - 20f, contentH));
             GUI.Label(new Rect(0f, 0f, view.width - 20f, contentH), _aarText, body);
             GUI.EndScrollView();
 
             GUIStyle hint = new GUIStyle(GUI.skin.label) { fontSize = 12, alignment = TextAnchor.MiddleRight };
-            hint.normal.textColor = new Color(0.7f, 0.75f, 0.75f);
-            GUI.Label(new Rect(r.x + 18f, r.yMax - 32f, r.width - 36f, 22f),
-                $"스냅샷 {_snapshots.Count}장 분석  |  [P] 닫기" + (_pc != null && _pc.isDead ? "  |  [R]/[Enter] 재시작" : ""), hint);
+            TacticalUiSkin.DrawShadowLabel(new Rect(r.x + 24f, r.yMax - 34f, r.width - 48f, 22f),
+                $"스냅샷 {_snapshots.Count}장   ·   [ESC] 닫기" + (_pc != null && _pc.isDead ? "   ·   [R]/[Enter] 재시작" : ""),
+                hint, TacticalUiSkin.TextMuted);
+
+            // 우측 상단 클릭 닫기 버튼
+            if (TacticalUiSkin.DrawGlassButton(new Rect(r.xMax - 92f, r.y + 12f, 72f, 28f), "ESC 닫기", TacticalUiSkin.AccentAmber, false, 0.85f))
+            {
+                _aarVisible = false;
+            }
         }
 
         GUI.color = Color.white;

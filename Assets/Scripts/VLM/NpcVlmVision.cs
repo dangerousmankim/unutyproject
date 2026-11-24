@@ -24,8 +24,6 @@ public class NpcVlmVision : MonoBehaviour
     private TargetDummy _dummy;
     private float _nextThinkTime;
     private bool _waiting;
-    private string _calloutText = "";
-    private float _calloutHideTime;
 
     [System.Serializable]
     private class VisionDecision
@@ -51,14 +49,17 @@ public class NpcVlmVision : MonoBehaviour
 
     private void Update()
     {
+        if (GameOpeningMenu.IsMenuOpen) return;
         if (!enableNpcVision || _dummy == null || _dummy.IsDefeated || _waiting) return;
         if (Time.time < _nextThinkTime || Time.time < _nextGlobalRequestTime) return;
 
         Transform player = _dummy.PlayerTarget;
         if (player == null) return;
 
-        Vector3 eyePos = transform.position + Vector3.up * 1.62f + transform.forward * 0.3f;
-        Vector3 playerChest = player.position + Vector3.up * 1.2f;
+        CharacterController pcc = player.GetComponent<CharacterController>();
+        float pHeight = pcc != null ? pcc.height : 1.8f;
+        Vector3 eyePos = transform.position + Vector3.up * 1.55f + transform.forward * 0.12f;
+        Vector3 playerChest = player.position + Vector3.up * (pHeight * 0.56f);
         float dist = Vector3.Distance(eyePos, playerChest);
         if (dist > visionRange || !HasLineOfSight(eyePos, playerChest, player)) return;
 
@@ -108,13 +109,7 @@ public class NpcVlmVision : MonoBehaviour
         string tactic = string.IsNullOrEmpty(d.tactic) ? "hold" : d.tactic.Trim().ToLowerInvariant();
         _dummy.ApplyVisionTactic(tactic, thinkInterval * 0.85f);
 
-        if (!string.IsNullOrEmpty(d.callout))
-        {
-            _calloutText = d.callout;
-            _calloutHideTime = Time.time + 3.0f;
-        }
-
-        Debug.Log($"[VLM-NPC{(simulated ? " 시뮬" : "")}] {name}: 플레이어={d.player_state}, 전술={tactic}, 외침=\"{d.callout}\"");
+        Debug.Log($"[VLM-NPC{(simulated ? " 시뮬" : "")}] {name}: 플레이어={d.player_state}, 전술={tactic}");
     }
 
     private static VisionDecision ParseDecision(string text)
@@ -180,26 +175,5 @@ public class NpcVlmVision : MonoBehaviour
         return true;
     }
 
-    private void OnGUI()
-    {
-        if (string.IsNullOrEmpty(_calloutText) || Time.time > _calloutHideTime) return;
-        Camera cam = Camera.main;
-        if (cam == null || _dummy == null) return;
-
-        Vector3 head = transform.position + Vector3.up * 2.05f;
-        Vector3 sp = cam.WorldToScreenPoint(head);
-        if (sp.z <= 0f) return;
-
-        float y = Screen.height - sp.y;
-        GUIStyle st = new GUIStyle(GUI.skin.label) { fontSize = 14, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
-        string label = $"\"{_calloutText}\"  [{_dummy.CurrentTactic}]";
-        Vector2 size = st.CalcSize(new GUIContent(label));
-        Rect r = new Rect(sp.x - size.x * 0.5f - 6f, y - size.y - 4f, size.x + 12f, size.y + 4f);
-
-        GUI.color = new Color(0f, 0f, 0f, 0.6f);
-        GUI.DrawTexture(r, Texture2D.whiteTexture);
-        GUI.color = Color.white;
-        st.normal.textColor = new Color(1f, 0.45f, 0.35f, 1f);
-        GUI.Label(r, label, st);
-    }
+    // 적 NPC 머리 위 말풍선 대사는 출력하지 않음 (전술 AI 판단만 내부 동작)
 }

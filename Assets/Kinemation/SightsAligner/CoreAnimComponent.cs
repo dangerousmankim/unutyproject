@@ -377,19 +377,23 @@ namespace Kinemation.SightsAligner
             float cosCycle = Mathf.Cos(_locomotionCycle);
             float doubleCos = Mathf.Cos(_locomotionCycle * 2f);
 
+            bool isFpp = !isThirdPerson && hideHeadInFPP;
+
             // 1. 골반(B-hips)
+            // 1인칭(FPP)에서는 질주/보행 시 상체가 카메라와 겹치지 않도록 몸통을 뒤쪽으로 살짝 당겨 유지
             if (_hipsBone != null)
             {
                 float crouchDropY = -0.34f * _smoothCrouchWeight;
                 float walkBobY = Mathf.Abs(sinCycle) * 0.035f * _smoothMoveWeight * (1f + _smoothRunWeight * 0.5f);
                 float landDropY = -0.10f * _smoothLand;
-                float swayX = cosCycle * 0.022f * _smoothMoveWeight;
+                float swayX = cosCycle * 0.022f * _smoothMoveWeight * (isFpp ? 0.35f : 1f);
+                float fppBackZ = isFpp ? (-0.24f - 0.12f * _smoothRunWeight) : 0f;
 
-                AnimToolkitLib.MoveInBoneSpace(transform, _hipsBone, new Vector3(swayX, crouchDropY + walkBobY + landDropY, 0f));
+                AnimToolkitLib.MoveInBoneSpace(transform, _hipsBone, new Vector3(swayX, crouchDropY + walkBobY + landDropY, fppBackZ));
                 AnimToolkitLib.RotateInBoneSpace(meshRot, _hipsBone, new Vector3(
-                    _smoothRunWeight * 6f,
-                    sinCycle * 5f * _smoothMoveWeight,
-                    cosCycle * 2.5f * _smoothMoveWeight));
+                    isFpp ? 0f : (_smoothRunWeight * 6f),
+                    sinCycle * (isFpp ? 1.5f : 5f) * _smoothMoveWeight,
+                    cosCycle * (isFpp ? 0.8f : 2.5f) * _smoothMoveWeight));
             }
 
             // 2. 다리 보행/질주/앉기/점프 애니메이션
@@ -425,12 +429,16 @@ namespace Kinemation.SightsAligner
                 AnimToolkitLib.RotateInBoneSpace(meshRot, _rightFootBone, new Vector3(rightFootPitch, 0f, 0f));
 
             // 3. 척추(B-spine) & 흉부(B-chest)
-            float breathPitch = Mathf.Sin(Time.time * 2.1f) * 1.4f;
-            float forwardLeanPitch = 14f * _smoothCrouchWeight + 12f * _smoothRunWeight + doubleCos * 2f * _smoothMoveWeight;
+            // 1인칭 질주 시 상체가 앞으로 숙여지며 카메라와 몸이 겹치는 현상을 막기 위해 FPP에서는 전방 숙임/비틀림 억제
+            float breathPitch = Mathf.Sin(Time.time * 2.1f) * (isFpp ? 0.5f : 1.4f);
+            float forwardLeanPitch = isFpp
+                ? (5f * _smoothCrouchWeight)
+                : (14f * _smoothCrouchWeight + 12f * _smoothRunWeight + doubleCos * 2f * _smoothMoveWeight);
             float recoilPitch = -7.5f * _smoothRecoil;
-            float camPitchShare = Mathf.Clamp(cameraPitch, -45f, 45f) * 0.35f;
+            float camPitchShare = isFpp ? 0f : Mathf.Clamp(cameraPitch, -45f, 45f) * 0.35f;
             float leanRoll = -_smoothLean * 11f;
-            float counterYaw = -sinCycle * 5.5f * _smoothMoveWeight;
+            float counterYaw = isFpp ? 0f : (-sinCycle * 5.5f * _smoothMoveWeight);
+            float chestRunTwist = isFpp ? 0f : (_smoothRunWeight * -10f);
 
             if (_spineBone != null)
             {
@@ -444,14 +452,18 @@ namespace Kinemation.SightsAligner
             {
                 AnimToolkitLib.RotateInBoneSpace(meshRot, _chestBone, new Vector3(
                     forwardLeanPitch * 0.5f + breathPitch * 0.5f + camPitchShare * 0.6f + recoilPitch,
-                    counterYaw * 0.5f + (_smoothRunWeight * -10f),
+                    counterYaw * 0.5f + chestRunTwist,
                     leanRoll * 0.45f));
             }
 
-            // 4. 1인칭 시점에서는 카메라 시야를 가리지 않도록 머리/목 크기 조절, 3인칭에서는 전신 정상 표시
+            // 4. 1인칭 시점에서는 카메라 시야를 가리지 않도록 머리/목 모두 축소, 3인칭에서는 전신 정상 표시
+            if (_neckBone != null)
+            {
+                _neckBone.localScale = isFpp ? (Vector3.one * 0.0001f) : Vector3.one;
+            }
             if (_headBone != null)
             {
-                if (!isThirdPerson && hideHeadInFPP)
+                if (isFpp)
                 {
                     _headBone.localScale = Vector3.one * 0.0001f;
                 }
