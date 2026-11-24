@@ -22,10 +22,19 @@ public class TargetDummy : MonoBehaviour
     public float stoppingDistance = 7.5f;
 
     [Tooltip("플레이어 경계/교전 감지 거리")]
-    public float detectRange = 36f;
+    public float detectRange = 24f;
 
     [Tooltip("체크 시 자리를 지키며 좌우 피킹 위주로 교전 (Ambush / Hold Angle)")]
     public bool holdAngleTactic = false;
+
+    [Tooltip("담당 경계 구역 이름 (마지막 용의자 위치 브리핑용)")]
+    public string assignedSectorName = "창고 구역";
+
+    [Tooltip("담당 초소에서 최대 이탈 가능 반경 (m) — 맵 전체로 몰려오는 현상 방지")]
+    public float maxRoamRadius = 12f;
+
+    [Tooltip("플레이어를 시야/청각으로 포착해 교전 상태에 들어갔는지 여부")]
+    public bool isAlerted = false;
 
     [Header("--- [적 NPC 사격 설정] ---")]
     [Tooltip("적 NPC 사격 발사 간격 (초)")]
@@ -41,12 +50,13 @@ public class TargetDummy : MonoBehaviour
     private PlayerControllers.FPP_PlayerController playerController;
     private int bodyHits = 0;
     private bool isDefeated = false;
-    private float floorY = 0.131f;
+    private float floorY = 0f;
     private float strafeSeed;
-    private float anchorX;
     private float hitFlinchTimer = 0f;
     private float nextEnemyFireTime = 0f;
+    private float nextLosCheckTime = 0f;
     private float tracerHideTime = -1f;
+    private Vector3 guardPostPos;
     private LineRenderer bulletTracer;
 
     // --- VLM 시야 기반 전술(NpcVlmVision이 설정) ---
@@ -86,9 +96,9 @@ public class TargetDummy : MonoBehaviour
         }
 
         floorY = transform.position.y;
-        if (Physics.Raycast(transform.position + Vector3.up * 1.0f, Vector3.down, out RaycastHit floorHit, 2.5f))
+        if (TrySampleFloor(transform.position, out float initFloorY))
         {
-            floorY = floorHit.point.y;
+            floorY = initFloorY;
         }
         else if (player != null)
         {
@@ -96,16 +106,18 @@ public class TargetDummy : MonoBehaviour
         }
 
         strafeSeed = Random.Range(0f, 100f);
-        holdAngleTactic = Random.value < 0.45f;
-        moveSpeed = Random.Range(1.25f, 1.70f);
-        stoppingDistance = holdAngleTactic ? Random.Range(7.5f, 12.0f) : Random.Range(5.5f, 8.5f);
-        fireInterval = Random.Range(1.15f, 1.55f);
+        holdAngleTactic = Random.value < 0.55f;
+        moveSpeed = Random.Range(1.25f, 1.65f);
+        stoppingDistance = holdAngleTactic ? Random.Range(8.0f, 12.5f) : Random.Range(6.0f, 9.0f);
+        fireInterval = Random.Range(1.20f, 1.60f);
         nextEnemyFireTime = Time.time + Random.Range(0.75f, 1.25f);
+        isAlerted = false;
+        nextLosCheckTime = Time.time + Random.Range(0.1f, 0.35f);
 
         Vector3 startPos = transform.position;
         startPos.y = floorY;
         transform.position = startPos;
-        anchorX = startPos.x;
+        guardPostPos = startPos;
 
         Transform oldWeapon = transform.Find("Enemy_SCAR_L");
         if (oldWeapon != null)
@@ -392,6 +404,8 @@ public class TargetDummy : MonoBehaviour
 
     private void Update()
     {
+        if (GameOpeningMenu.IsMenuOpen) return;
+
         if (bulletTracer != null && bulletTracer.enabled && Time.time >= tracerHideTime)
         {
             bulletTracer.enabled = false;
@@ -431,7 +445,28 @@ public class TargetDummy : MonoBehaviour
         Vector3 flatDir = new Vector3(toPlayer.x, 0f, toPlayer.z);
         float dist = flatDir.magnitude;
 
-        if (dist <= detectRange && dist > 0.01f)
+        // 경계 대기 상태: 시야(LOS) 포착 또는 같은 층 근거리 발소리(< 7.5m) 감지 전까지 초소에서 각 잡고 대기
+        if (!isAlerted)
+        {
+            if (Time.time >= nextLosCheckTime)
+            {
+                nextLosCheckTime = Time.time + 0.22f;
+                bool closeFootsteps = dist < 7.5f && Mathf.Abs(toPlayer.y) < 2.6f;
+                bool spottedBySight = dist <= detectRange && HasDirectLineOfSightToPlayer();
+                if (closeFootsteps || spottedBySight)
+                {
+                    SetAlerted();
+                }
+            }
+
+            if (kinemationAnim != null)
+            {
+                kinemationAnim.SetSituationalState(false, false, false, true, false, true, true, 0f, Vector2.zero, 0f, 0f, 0f, 0f, 0f);
+            }
+            return;
+        }
+
+        if (dist <= detectRange + 8f && dist > 0.01f)
         {
             Quaternion targetRot = Quaternion.LookRotation(flatDir.normalized, Vector3.up);
             if (hitFlinchTimer > 0f)
@@ -441,66 +476,83 @@ public class TargetDummy : MonoBehaviour
             transform.rotation = Quaternion.Slerp(transform.rotation, targetRot, Time.deltaTime * turnSpeed);
 
             Vector3 nextPos = transform.position;
-            bool bothInCentralTunnel = Mathf.Abs(transform.position.x - (-47.53f)) < 1.35f
-                                       && Mathf.Abs(playerTarget.position.x - (-47.53f)) < 1.35f
-                                       && playerTarget.position.y < 0.85f;
 
             if (hitFlinchTimer <= 0f)
             {
                 Vector3 desiredMove = Vector3.zero;
                 if (dist > stoppingDistance)
                 {
-                    float advanceFactor = holdAngleTactic ? 0.55f : 1.0f;
-                    desiredMove = flatDir.normalized * (moveSpeed * advanceFactor * Time.deltaTime);
+                    float advanceFactor = holdAngleTactic ? 0.50f : 0.95f;
+                    desiredMove += flatDir.normalized * (moveSpeed * advanceFactor * Time.deltaTime);
                 }
                 else if (dist < stoppingDistance - 2.2f)
                 {
-                    desiredMove = -flatDir.normalized * (moveSpeed * 0.65f * Time.deltaTime);
+                    desiredMove -= flatDir.normalized * (moveSpeed * 0.65f * Time.deltaTime);
                 }
 
-                // 실내/문틀 벽면에 막히지 않는 경우에만 전진/후퇴 적용
-                if (desiredMove.sqrMagnitude > 0.00001f)
+                // 창고 통로/복도/엄폐물 사이에서 좌우 피킹 기동 합성
+                float strafeVel = Mathf.Cos((Time.time + strafeSeed) * 1.35f) * 0.55f * strafeScale * Time.deltaTime;
+                desiredMove += transform.right * strafeVel;
+
+                // 벽·선반·상자·기둥 장애물을 SphereCast로 검사하고 막히면 벽면을 따라 자연스럽게 슬라이드
+                if (desiredMove.sqrMagnitude > 0.000001f)
                 {
-                    Vector3 waistOrigin = transform.position + Vector3.up * 0.9f;
-                    if (!Physics.Raycast(waistOrigin, desiredMove.normalized, 0.55f))
+                    Vector3 moveDir = desiredMove.normalized;
+                    float moveDist = desiredMove.magnitude;
+                    Vector3 waistOrigin = transform.position + Vector3.up * 0.92f;
+                    bool blocked = false;
+                    Vector3 blockNormal = Vector3.zero;
+
+                    RaycastHit[] obsHits = Physics.SphereCastAll(waistOrigin, 0.28f, moveDir, moveDist + 0.35f, ~0, QueryTriggerInteraction.Ignore);
+                    float closestHit = float.MaxValue;
+                    for (int i = 0; i < obsHits.Length; i++)
                     {
-                        nextPos += desiredMove;
+                        Collider c = obsHits[i].collider;
+                        if (c == null || c.transform.IsChildOf(transform) || c.transform.IsChildOf(playerTarget)) continue;
+                        if (obsHits[i].distance < closestHit)
+                        {
+                            closestHit = obsHits[i].distance;
+                            blockNormal = obsHits[i].normal;
+                            blocked = true;
+                        }
+                    }
+
+                    Vector3 candidateStep = desiredMove;
+                    if (blocked)
+                    {
+                        Vector3 slideDir = Vector3.ProjectOnPlane(desiredMove, new Vector3(blockNormal.x, 0f, blockNormal.z));
+                        if (slideDir.sqrMagnitude > 0.000001f &&
+                            !Physics.SphereCast(waistOrigin, 0.26f, slideDir.normalized, out _, slideDir.magnitude + 0.3f, ~0, QueryTriggerInteraction.Ignore))
+                        {
+                            candidateStep = slideDir;
+                        }
+                        else
+                        {
+                            candidateStep = Vector3.zero;
+                        }
+                    }
+
+                    // 이동하려는 발밑에 실제 바닥이 있고, 담당 구역(maxRoamRadius) 안이며 플레이어 몸과 겹치지 않을 때만 전진
+                    if (candidateStep.sqrMagnitude > 0.000001f)
+                    {
+                        Vector3 steppedPos = nextPos + candidateStep;
+                        Vector3 diffToPlayer = new Vector3(steppedPos.x - playerTarget.position.x, 0f, steppedPos.z - playerTarget.position.z);
+                        Vector3 diffToPost = new Vector3(steppedPos.x - guardPostPos.x, 0f, steppedPos.z - guardPostPos.z);
+                        bool withinSector = diffToPost.magnitude <= maxRoamRadius || diffToPost.magnitude < Vector3.Distance(transform.position, guardPostPos);
+                        if (withinSector && diffToPlayer.magnitude >= 1.25f && TrySampleFloor(steppedPos, out float steppedFloorY))
+                        {
+                            nextPos = steppedPos;
+                            floorY = Mathf.Lerp(floorY, steppedFloorY, Time.deltaTime * 12f);
+                        }
                     }
                 }
-
-                if (bothInCentralTunnel)
-                {
-                    float strafeWave = Mathf.Sin((Time.time + strafeSeed) * 1.35f) * 0.42f * strafeScale;
-                    float targetX = Mathf.Clamp(anchorX + strafeWave, -48.28f, -46.75f);
-                    nextPos.x = Mathf.Lerp(nextPos.x, targetX, Time.deltaTime * 2.2f);
-                }
-                else
-                {
-                    // 실내 공간에서는 좌우(Right 벡터) 방향으로 벽 충돌을 확인하며 자연스럽게 피킹/기동
-                    float strafeVel = Mathf.Cos((Time.time + strafeSeed) * 1.35f) * 0.45f * strafeScale * Time.deltaTime;
-                    Vector3 strafeDir = transform.right * Mathf.Sign(strafeVel);
-                    if (!Physics.Raycast(transform.position + Vector3.up * 0.9f, strafeDir, 0.55f))
-                    {
-                        nextPos += transform.right * strafeVel;
-                    }
-                }
             }
-
-            if (bothInCentralTunnel)
+            else if (TrySampleFloor(nextPos, out float idleFloorY))
             {
-                nextPos.x = Mathf.Clamp(nextPos.x, -48.32f, -46.72f);
+                floorY = Mathf.Lerp(floorY, idleFloorY, Time.deltaTime * 12f);
             }
 
-            // 실내 바닥 및 계단 높이를 근거리 하향 레이캐스트로 추적 (천장 스냅 방지를 위해 +1.0m에서만 아래로 검사)
-            if (Physics.Raycast(nextPos + Vector3.up * 1.05f, Vector3.down, out RaycastHit groundHit, 2.3f))
-            {
-                if (!groundHit.collider.transform.IsChildOf(transform) && !groundHit.collider.transform.IsChildOf(playerTarget))
-                {
-                    floorY = Mathf.Lerp(floorY, groundHit.point.y, Time.deltaTime * 12f);
-                }
-            }
             nextPos.y = floorY;
-
             transform.position = nextPos;
 
             // 플레이어를 향해 사격 수행
@@ -532,7 +584,29 @@ public class TargetDummy : MonoBehaviour
     }
 
     /// <summary>
-    /// 상대 NPC가 플레이어를 시야에 포착하면 SCAR-L을 발사하여 플레이어 체력을 1씩 깎습니다 (총 6발 피격 시 플레이어 사망).
+    /// 발밑의 유효한 바닥 콜라이더 높이를 탐색합니다 (자신·플레이어·트리거 제외, 경사면/바닥 법선 검사 포함).
+    /// </summary>
+    private bool TrySampleFloor(Vector3 pos, out float sampledY)
+    {
+        RaycastHit[] hits = Physics.RaycastAll(pos + Vector3.up * 1.15f, Vector3.down, 2.45f, ~0, QueryTriggerInteraction.Ignore);
+        System.Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+        for (int i = 0; i < hits.Length; i++)
+        {
+            Collider c = hits[i].collider;
+            if (c == null || c.transform.IsChildOf(transform)) continue;
+            if (playerTarget != null && c.transform.IsChildOf(playerTarget)) continue;
+            if (hits[i].normal.y < 0.70f) continue;
+            sampledY = hits[i].point.y;
+            return true;
+        }
+        sampledY = floorY;
+        return false;
+    }
+
+    /// <summary>
+    /// 상대 NPC가 플레이어를 실제 시야에 포착했을 때만 SCAR-L을 발사합니다.
+    /// - 앉기(Crouch) 높이 / 피킹(Q·E) 머리 위치를 반영해 엄폐물(상자·선반·드럼통·벽·기둥) 뒤에 숨어 있으면 절대 쏘지 않음
+    /// - 적 총구가 엄폐물에 파묻힌 상태로 벽을 뚫고 쏘는 현상 방지
     /// </summary>
     private void TryShootAtPlayer(float distToPlayer)
     {
@@ -540,27 +614,46 @@ public class TargetDummy : MonoBehaviour
         if (Time.time < nextEnemyFireTime || hitFlinchTimer > 0f) return;
         if (distToPlayer > detectRange) return;
 
+        Vector3 enemyEyeOrigin = transform.position + Vector3.up * 1.48f;
         Vector3 muzzlePos = equippedWeapon != null
             ? equippedWeapon.transform.TransformPoint(new Vector3(0f, 0.06f, 0.52f))
             : transform.position + Vector3.up * 1.32f + transform.forward * 0.45f;
-        Vector3 targetChestPos = playerTarget.position + Vector3.up * 1.25f;
-        Vector3 fireDir = (targetChestPos - muzzlePos).normalized;
-        float checkDist = Vector3.Distance(muzzlePos, targetChestPos);
 
-        // 벽 너머에서는 쏘지 않도록 시야(Line of Sight) 확인
-        RaycastHit[] hits = Physics.RaycastAll(muzzlePos, fireDir, checkDist);
-        System.Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
-
-        for (int i = 0; i < hits.Length; i++)
+        // 적 몸통(눈)과 총구 사이에 벽/상자가 끼어 있으면(엄폐물에 총이 박힌 상태) 사격 금지
+        Vector3 eyeToMuzzle = muzzlePos - enemyEyeOrigin;
+        float muzzleDist = eyeToMuzzle.magnitude;
+        if (muzzleDist > 0.05f)
         {
-            Collider col = hits[i].collider;
-            if (col == null || col.isTrigger) continue;
-            if (col.transform.IsChildOf(transform)) continue;
-            if (col.transform.IsChildOf(playerTarget))
+            RaycastHit[] muzzleCheck = Physics.RaycastAll(enemyEyeOrigin, eyeToMuzzle / muzzleDist, muzzleDist, ~0, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < muzzleCheck.Length; i++)
             {
-                break; // 플레이어에게 도달 성공
+                Collider c = muzzleCheck[i].collider;
+                if (c == null || c.transform.IsChildOf(transform)) continue;
+                if (!c.transform.IsChildOf(playerTarget))
+                {
+                    nextEnemyFireTime = Time.time + 0.35f;
+                    return;
+                }
             }
-            // 중간에 벽이나 장애물이 가로막고 있으면 사격 보류
+        }
+
+        // 플레이어의 실제 현재 키(서기 1.8m / 앉기 1.0m)와 피킹 카메라 위치 기준 가슴·머리 좌표 계산
+        GetActualPlayerAimPoints(out Vector3 actualChestPos, out Vector3 actualHeadPos);
+
+        Vector3 validTargetPos;
+        if (HasUnobstructedShotToPoint(enemyEyeOrigin, actualChestPos) &&
+            HasUnobstructedShotToPoint(muzzlePos, actualChestPos))
+        {
+            validTargetPos = actualChestPos;
+        }
+        else if (HasUnobstructedShotToPoint(enemyEyeOrigin, actualHeadPos) &&
+                 HasUnobstructedShotToPoint(muzzlePos, actualHeadPos))
+        {
+            validTargetPos = actualHeadPos;
+        }
+        else
+        {
+            // 엄폐물 뒤에 가려져 있으면 사격 보류
             nextEnemyFireTime = Time.time + 0.35f;
             return;
         }
@@ -575,17 +668,106 @@ public class TargetDummy : MonoBehaviour
         if (bulletTracer != null)
         {
             bulletTracer.SetPosition(0, muzzlePos);
-            bulletTracer.SetPosition(1, targetChestPos + Random.insideUnitSphere * 0.08f);
+            bulletTracer.SetPosition(1, validTargetPos + Random.insideUnitSphere * 0.05f);
             bulletTracer.enabled = true;
             tracerHideTime = Time.time + 0.085f;
         }
 
-        playerController.TakeDamage(1);
+        playerController.TakeDamage(1, muzzlePos);
+    }
+
+    private void GetActualPlayerAimPoints(out Vector3 chestPos, out Vector3 headPos)
+    {
+        CharacterController pcc = playerTarget != null ? playerTarget.GetComponent<CharacterController>() : null;
+        float pHeight = pcc != null ? pcc.height : (playerController != null && playerController.IsCrouching ? 1.0f : 1.8f);
+        chestPos = playerTarget.position + Vector3.up * (pHeight * 0.56f);
+
+        if (playerController != null && playerController.cameraTransform != null && !playerController.isThirdPerson)
+        {
+            headPos = playerController.cameraTransform.position;
+        }
+        else
+        {
+            headPos = playerTarget.position + Vector3.up * Mathf.Max(0.45f, pHeight - 0.16f);
+        }
+    }
+
+    /// <summary>
+    /// 시작점(fromOrigin)에서 목표점(targetPoint)까지 엄폐물(상자·선반·벽·기둥·드럼통)에 막히지 않고
+    /// 실제로 플레이어 콜라이더에 도달하는지 Raycast + SphereCast(0.08m)로 엄격히 검사합니다.
+    /// </summary>
+    private bool HasUnobstructedShotToPoint(Vector3 fromOrigin, Vector3 targetPoint)
+    {
+        if (playerTarget == null) return false;
+        Vector3 dir = targetPoint - fromOrigin;
+        float dist = dir.magnitude;
+        if (dist < 0.05f) return true;
+        Vector3 normDir = dir / dist;
+
+        // 1) 중심 Raycast: 플레이어 콜라이더에 직접 닿기 전에 어떤 장애물도 없어야 함
+        RaycastHit[] rayHits = Physics.RaycastAll(fromOrigin, normDir, dist + 0.55f, ~0, QueryTriggerInteraction.Ignore);
+        System.Array.Sort(rayHits, (a, b) => a.distance.CompareTo(b.distance));
+        bool hitPlayerRay = false;
+        for (int i = 0; i < rayHits.Length; i++)
+        {
+            Collider col = rayHits[i].collider;
+            if (col == null || col.transform.IsChildOf(transform)) continue;
+            if (col.transform.IsChildOf(playerTarget))
+            {
+                hitPlayerRay = true;
+                break;
+            }
+            return false; // 플레이어보다 앞에 엄폐물/벽 존재
+        }
+        if (!hitPlayerRay) return false;
+
+        // 2) 반경 0.08m SphereCast: 선반 틈새나 엄폐물 모서리 미세 틈을 뚫고 쏘는 현상 방지
+        RaycastHit[] sphereHits = Physics.SphereCastAll(fromOrigin, 0.08f, normDir, dist, ~0, QueryTriggerInteraction.Ignore);
+        System.Array.Sort(sphereHits, (a, b) => a.distance.CompareTo(b.distance));
+        for (int i = 0; i < sphereHits.Length; i++)
+        {
+            Collider col = sphereHits[i].collider;
+            if (col == null || col.transform.IsChildOf(transform)) continue;
+            if (col.transform.IsChildOf(playerTarget)) return true;
+            return false;
+        }
+
+        return true;
+    }
+
+    public void SetAlerted()
+    {
+        if (isAlerted) return;
+        isAlerted = true;
+        nextEnemyFireTime = Mathf.Max(nextEnemyFireTime, Time.time + Random.Range(0.75f, 1.15f));
+    }
+
+    public void AlertFromNearbyCombat(Vector3 soundPos)
+    {
+        if (isDefeated || isAlerted) return;
+        if (Mathf.Abs(soundPos.y - transform.position.y) > 3.0f) return;
+        float horizDist = Vector3.Distance(
+            new Vector3(soundPos.x, 0f, soundPos.z),
+            new Vector3(transform.position.x, 0f, transform.position.z));
+        if (horizDist <= 11.5f)
+        {
+            SetAlerted();
+        }
+    }
+
+    private bool HasDirectLineOfSightToPlayer()
+    {
+        if (playerTarget == null) return false;
+        Vector3 eyePos = transform.position + Vector3.up * 1.52f;
+        GetActualPlayerAimPoints(out Vector3 actualChestPos, out Vector3 actualHeadPos);
+        return HasUnobstructedShotToPoint(eyePos, actualHeadPos) || HasUnobstructedShotToPoint(eyePos, actualChestPos);
     }
 
     public void TakeHit(bool headshot, Vector3 hitDirection)
     {
         if (isDefeated) return;
+        SetAlerted();
+        if (spawner != null) spawner.AlertNearbySuspects(transform.position);
 
         if (headshot)
         {
@@ -593,11 +775,11 @@ public class TargetDummy : MonoBehaviour
             if (bulletTracer != null) bulletTracer.enabled = false;
             if (kinemationAnim != null) kinemationAnim.enabled = false;
             TriggerDefeatRagdoll(hitDirection * 1.25f);
-            Neutralized?.Invoke(this, true);
             if (spawner != null)
             {
                 spawner.OnSuspectNeutralized(this);
             }
+            Neutralized?.Invoke(this, true);
             Destroy(gameObject, 1.1f);
         }
         else
@@ -618,11 +800,11 @@ public class TargetDummy : MonoBehaviour
                 if (bulletTracer != null) bulletTracer.enabled = false;
                 if (kinemationAnim != null) kinemationAnim.enabled = false;
                 TriggerDefeatRagdoll(hitDirection);
-                Neutralized?.Invoke(this, false);
                 if (spawner != null)
                 {
                     spawner.OnSuspectNeutralized(this);
                 }
+                Neutralized?.Invoke(this, false);
                 Destroy(gameObject, 1.2f);
             }
         }

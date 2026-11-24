@@ -155,6 +155,17 @@ namespace PlayerControllers
         private Vector3 _recoilOffsetEuler;
         private LineRenderer _laserLine;
         private Transform _laserEmitterPoint;
+        private GameObject _laserDot;
+        private float _smoothHealthFill = 6f;
+
+        private struct DamageIndicator
+        {
+            public Vector3 attackerWorldPos;
+            public float hitTime;
+            public float duration;
+        }
+        private readonly System.Collections.Generic.List<DamageIndicator> _damageIndicators =
+            new System.Collections.Generic.List<DamageIndicator>();
         private Renderer[] _weaponRenderers;
         private Renderer[] _characterRenderers;
         private static Texture2D _scopeOverlayTex;
@@ -201,13 +212,37 @@ namespace PlayerControllers
             magazineSize = 30;
             currentAmmo = magazineSize;
 
-            Cursor.lockState = CursorLockMode.Locked;
-            Cursor.visible = false;
+            if (!GameOpeningMenu.IsMenuOpen)
+            {
+                Cursor.lockState = CursorLockMode.Locked;
+                Cursor.visible = false;
+            }
 
             SetupModel();
             SetupWeaponReferences();
             SetupKinemationReferences();
             EnsureScopeOverlayTexture();
+        }
+
+        /// <summary>
+        /// 상대 NPC의 사격에 맞았을 때 호출됩니다 (공격자 월드 좌표 전달 시 화면 중앙 피격 방향 인디케이터 표시).
+        /// </summary>
+        public void TakeDamage(int amount, Vector3 attackerWorldPos)
+        {
+            if (!isDead)
+            {
+                _damageIndicators.Add(new DamageIndicator
+                {
+                    attackerWorldPos = attackerWorldPos,
+                    hitTime = Time.time,
+                    duration = 1.45f
+                });
+                while (_damageIndicators.Count > 5)
+                {
+                    _damageIndicators.RemoveAt(0);
+                }
+            }
+            TakeDamage(amount);
         }
 
         /// <summary>
@@ -244,7 +279,10 @@ namespace PlayerControllers
             _regenProgress = 0f;
             isDead = false;
             currentHealth = maxHealth;
+            _smoothHealthFill = maxHealth;
             currentAmmo = magazineSize;
+            _damageIndicators.Clear();
+            VlmTacticalSystem.CloseReportIfOpen();
             _isReloading = false;
             _adsBlend = 0f;
             _tppAimBlend = 0f;
@@ -430,13 +468,31 @@ namespace PlayerControllers
 
             Shader unlitShader = Shader.Find("Universal Render Pipeline/Unlit");
             if (unlitShader == null) unlitShader = Shader.Find("Sprites/Default");
-            if (unlitShader != null && _laserLine.sharedMaterial == null)
+            Material laserMat = _laserLine.sharedMaterial;
+            if (unlitShader != null && laserMat == null)
             {
-                Material laserMat = new Material(unlitShader);
+                laserMat = new Material(unlitShader);
                 Color redLaser = new Color(1f, 0.08f, 0.08f, 0.85f);
                 laserMat.color = redLaser;
                 if (laserMat.HasProperty("_BaseColor")) laserMat.SetColor("_BaseColor", redLaser);
                 _laserLine.sharedMaterial = laserMat;
+            }
+
+            if (_laserDot == null)
+            {
+                _laserDot = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                _laserDot.name = "SCARL_LaserDot";
+                Collider dotCol = _laserDot.GetComponent<Collider>();
+                if (dotCol != null) Destroy(dotCol);
+                _laserDot.transform.localScale = Vector3.one * 0.024f;
+                Renderer dotRend = _laserDot.GetComponent<Renderer>();
+                if (dotRend != null)
+                {
+                    dotRend.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                    dotRend.receiveShadows = false;
+                    if (laserMat != null) dotRend.sharedMaterial = laserMat;
+                }
+                _laserDot.SetActive(false);
             }
         }
 
@@ -469,6 +525,8 @@ namespace PlayerControllers
 
         private void Update()
         {
+            if (GameOpeningMenu.IsMenuOpen) return;
+
             HandleCursorLock();
 
             if (isDead)
@@ -512,7 +570,7 @@ namespace PlayerControllers
 
         private void LateUpdate()
         {
-            if (isDead) return;
+            if (isDead || GameOpeningMenu.IsMenuOpen) return;
 
             UpdateWeaponAndAttachmentAnimations();
             if (kinemationComponent != null)
@@ -690,7 +748,7 @@ namespace PlayerControllers
             }
 
             // 마우스 좌클릭 사격
-            if (shootHeld && !_isReloading && currentAmmo > 0 && Time.time >= _nextFireTime)
+            if (shootHeld && !GameOpeningMenu.IsInputCooldownActive && !_isReloading && currentAmmo > 0 && Time.time >= _nextFireTime)
             {
                 // 질주 중 사격 시 즉시 사격 자세로 복귀
                 _sprintBlend = 0f;
@@ -978,24 +1036,65 @@ namespace PlayerControllers
         {
             if (_laserLine == null) return;
 
-            bool showLaser = laserEnabled && !_isReloading && _adsBlend < 0.42f && !isDead;
+            bool showLaser = laserEnabled && !_isReloading && _adsBlend < 0.42f && !isDead && !GameOpeningMenu.IsMenuOpen;
             _laserLine.enabled = showLaser;
-            if (!showLaser || _laserEmitterPoint == null) return;
-
-            Vector3 startPos = _laserEmitterPoint.position;
-            Vector3 dir = fpsWeaponObject != null ? fpsWeaponObject.transform.forward : transform.forward;
-            Vector3 endPos = startPos + dir * 60f;
-
-            if (Physics.Raycast(startPos, dir, out RaycastHit hit, 60f))
+            if (!showLaser || _laserEmitterPoint == null)
             {
-                if (!hit.collider.transform.IsChildOf(transform))
+                if (_laserDot != null && _laserDot.activeSelf) _laserDot.SetActive(false);
+                return;
+            }
+
+            // 1. 화면 중앙 크로스헤어(카메라 정면)가 조준 중인 정확한 월드 좌표 계산
+            const float maxLaserDist = 80f;
+            Vector3 aimOrigin = cameraTransform != null ? cameraTransform.position : _laserEmitterPoint.position;
+            Vector3 aimDir = cameraTransform != null ? cameraTransform.forward : transform.forward;
+            Vector3 targetPoint = aimOrigin + aimDir * maxLaserDist;
+            bool hitSurface = false;
+
+            RaycastHit[] camHits = Physics.RaycastAll(aimOrigin, aimDir, maxLaserDist, ~0, QueryTriggerInteraction.Ignore);
+            System.Array.Sort(camHits, (a, b) => a.distance.CompareTo(b.distance));
+            for (int i = 0; i < camHits.Length; i++)
+            {
+                Collider col = camHits[i].collider;
+                if (col == null || col.transform.IsChildOf(transform)) continue;
+                targetPoint = camHits[i].point;
+                hitSurface = true;
+                break;
+            }
+
+            // 2. 총기 레이저 모듈에서 크로스헤어 조준점으로 수렴하도록 빔 방향 정렬 (중간 장애물도 체크)
+            Vector3 startPos = _laserEmitterPoint.position;
+            Vector3 toTarget = targetPoint - startPos;
+            float distToTarget = toTarget.magnitude;
+            Vector3 endPos = targetPoint;
+
+            if (distToTarget > 0.05f)
+            {
+                RaycastHit[] beamHits = Physics.RaycastAll(startPos, toTarget / distToTarget, distToTarget - 0.02f, ~0, QueryTriggerInteraction.Ignore);
+                System.Array.Sort(beamHits, (a, b) => a.distance.CompareTo(b.distance));
+                for (int i = 0; i < beamHits.Length; i++)
                 {
-                    endPos = hit.point;
+                    Collider col = beamHits[i].collider;
+                    if (col == null || col.transform.IsChildOf(transform)) continue;
+                    endPos = beamHits[i].point;
+                    hitSurface = true;
+                    break;
                 }
             }
 
             _laserLine.SetPosition(0, startPos);
             _laserLine.SetPosition(1, endPos);
+
+            if (_laserDot != null)
+            {
+                _laserDot.SetActive(hitSurface);
+                if (hitSurface)
+                {
+                    _laserDot.transform.position = endPos - aimDir * 0.015f;
+                    float dotSize = Mathf.Clamp(Vector3.Distance(aimOrigin, endPos) * 0.0028f, 0.014f, 0.055f);
+                    _laserDot.transform.localScale = Vector3.one * dotSize;
+                }
+            }
         }
 
         private void PlayShootAnimation(Animator anim)
@@ -1104,7 +1203,7 @@ namespace PlayerControllers
         private void HandleCursorLock()
         {
 #if ENABLE_INPUT_SYSTEM
-            if (Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame)
+            if (GameOpeningMenu.Instance == null && Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame)
             {
                 Cursor.lockState = CursorLockMode.None;
                 Cursor.visible = true;
@@ -1117,7 +1216,7 @@ namespace PlayerControllers
                 Cursor.visible = false;
             }
 #else
-            if (Input.GetKeyDown(KeyCode.Escape))
+            if (GameOpeningMenu.Instance == null && Input.GetKeyDown(KeyCode.Escape))
             {
                 Cursor.lockState = CursorLockMode.None;
                 Cursor.visible = true;
@@ -1382,7 +1481,7 @@ namespace PlayerControllers
 
         private void OnGUI()
         {
-            if (Cursor.lockState != CursorLockMode.Locked) return;
+            if (GameOpeningMenu.IsMenuOpen || Cursor.lockState != CursorLockMode.Locked) return;
 
             float sw = Screen.width;
             float sh = Screen.height;
@@ -1445,8 +1544,8 @@ namespace PlayerControllers
                 }
                 else
                 {
-                    GUI.color = new Color(0.85f, 0.95f, 0.88f, 0.65f * (1f - _adsBlend));
-                    GUI.DrawTexture(new Rect(cx - 1.5f, cy - 1.5f, 3f, 3f), Texture2D.whiteTexture);
+                    float moveSpread = new Vector2(_cc.velocity.x, _cc.velocity.z).magnitude * 0.9f + (_recoilOffsetPos.magnitude * 180f);
+                    TacticalUiSkin.DrawMinimalCrosshair(cx, cy, moveSpread, 1f - _adsBlend);
                 }
             }
 
@@ -1457,195 +1556,229 @@ namespace PlayerControllers
 
         private void DrawPlayerHealthBarHud(float sw, float sh, float cx, float cy)
         {
-            // 1. 피격 시 화면 가장자리 붉은색 타격 점멸 효과
+            // 1. 피격 시 부드러운 방사형 붉은 비네트 효과
             float dmgElapsed = Time.time - _lastDamageTime;
-            if (dmgElapsed >= 0f && dmgElapsed < 0.40f)
+            if (dmgElapsed >= 0f && dmgElapsed < 0.45f)
             {
-                float flashAlpha = (1f - (dmgElapsed / 0.40f)) * 0.32f;
-                GUI.color = new Color(0.95f, 0.08f, 0.08f, flashAlpha);
-                GUI.DrawTexture(new Rect(0f, 0f, sw, 26f), Texture2D.whiteTexture);
-                GUI.DrawTexture(new Rect(0f, sh - 26f, sw, 26f), Texture2D.whiteTexture);
-                GUI.DrawTexture(new Rect(0f, 0f, 26f, sh), Texture2D.whiteTexture);
-                GUI.DrawTexture(new Rect(sw - 26f, 0f, 26f, sh), Texture2D.whiteTexture);
+                float flashAlpha = (1f - (dmgElapsed / 0.45f)) * 0.50f;
+                TacticalUiSkin.DrawVignette(sw, sh, new Color(0.85f, 0.08f, 0.08f, flashAlpha));
             }
 
-            // 2. 화면 하단 중앙 플레이어 체력바 (6발 피격 시 사망)
-            float barPanelW = 340f;
-            float barPanelH = 56f;
-            float bx = cx - barPanelW * 0.5f;
-            float by = sh - barPanelH - 22f;
+            // 저체력(1~2칸) 상시 은은한 위험 비네트
+            if (!isDead && currentHealth <= 2)
+            {
+                float pulse = 0.16f + Mathf.Sin(Time.time * 4.5f) * 0.06f;
+                TacticalUiSkin.DrawVignette(sw, sh, new Color(0.75f, 0.06f, 0.06f, pulse));
+            }
 
-            GUI.color = new Color(0.03f, 0.05f, 0.06f, 0.84f);
-            GUI.DrawTexture(new Rect(bx, by, barPanelW, barPanelH), Texture2D.whiteTexture);
+            // 1-B. 피격 방향 인디케이터 (화면 중앙 크로스헤어 주변에 공격자 방향 실시간 추적 표시)
+            if (!isDead && _damageIndicators.Count > 0)
+            {
+                float arcDiameter = Mathf.Clamp(Mathf.Min(sw, sh) * 0.28f, 160f, 260f);
+                Vector3 fwd = new Vector3(transform.forward.x, 0f, transform.forward.z);
+                Vector3 right = new Vector3(transform.right.x, 0f, transform.right.z);
+                if (fwd.sqrMagnitude > 0.001f) fwd.Normalize();
+                if (right.sqrMagnitude > 0.001f) right.Normalize();
 
-            float hpRatio = Mathf.Clamp01((float)currentHealth / Mathf.Max(1, maxHealth));
-            Color hpColor = new Color(0.22f, 0.92f, 0.48f, 0.96f);
-            if (currentHealth <= 2) hpColor = new Color(1.0f, 0.20f, 0.20f, 0.98f);
-            else if (currentHealth <= 4) hpColor = new Color(1.0f, 0.72f, 0.18f, 0.96f);
+                for (int i = _damageIndicators.Count - 1; i >= 0; i--)
+                {
+                    DamageIndicator ind = _damageIndicators[i];
+                    float age = Time.time - ind.hitTime;
+                    if (age >= ind.duration)
+                    {
+                        _damageIndicators.RemoveAt(i);
+                        continue;
+                    }
 
-            // 상단 포인트 라인
+                    Vector3 toAttacker = ind.attackerWorldPos - transform.position;
+                    Vector3 flatToAttacker = new Vector3(toAttacker.x, 0f, toAttacker.z);
+                    if (flatToAttacker.sqrMagnitude < 0.001f) continue;
+                    flatToAttacker.Normalize();
+
+                    float fwdDot = Vector3.Dot(fwd, flatToAttacker);
+                    float rightDot = Vector3.Dot(right, flatToAttacker);
+                    float angleDeg = Mathf.Atan2(rightDot, fwdDot) * Mathf.Rad2Deg;
+
+                    float norm = age / ind.duration;
+                    float alpha = (1f - norm) * (1f - norm * 0.35f) * 0.92f;
+                    // 직격 직후 살짝 커졌다가 안착하는 타격감
+                    float popScale = 1f + Mathf.Clamp01(1f - age / 0.14f) * 0.10f;
+                    TacticalUiSkin.DrawDamageDirectionArc(cx, cy, arcDiameter * popScale, angleDeg, alpha);
+                }
+            }
+
+            // 2. 좌하단 깔끔한 다크 글래스 단일 체력바
+            float targetFill = isDead ? 0f : Mathf.Clamp(currentHealth + _regenProgress, 0f, maxHealth);
+            _smoothHealthFill = Mathf.MoveTowards(_smoothHealthFill, targetFill, Time.deltaTime * 10f);
+            float hpRatio = Mathf.Clamp01(_smoothHealthFill / Mathf.Max(1, maxHealth));
+
+            float barPanelW = 216f;
+            float barPanelH = 48f;
+            float bx = 26f;
+            float by = sh - barPanelH - 24f;
+
+            Color hpColor = TacticalUiSkin.AccentMint;
+            if (currentHealth <= 2) hpColor = TacticalUiSkin.AccentCoral;
+            else if (currentHealth <= 4) hpColor = TacticalUiSkin.AccentAmber;
+
+            Color rimCol = currentHealth <= 2
+                ? new Color(hpColor.r, hpColor.g, hpColor.b, 0.45f)
+                : TacticalUiSkin.RimSubtle;
+            TacticalUiSkin.DrawGlassPanel(new Rect(bx, by, barPanelW, barPanelH), TacticalUiSkin.GlassDark, rimCol);
+
+            // 미니멀 메디컬 크로스 아이콘(+)
             GUI.color = hpColor;
-            GUI.DrawTexture(new Rect(bx, by, barPanelW * hpRatio, 3f), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(bx + 14f, by + 13f, 8f, 2.2f), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(bx + 16.9f, by + 10.1f, 2.2f, 8f), Texture2D.whiteTexture);
+            GUI.color = Color.white;
 
             GUIStyle titleStyle = new GUIStyle(GUI.skin.label)
             {
-                fontSize = 13,
+                fontSize = 11,
                 fontStyle = FontStyle.Bold,
                 alignment = TextAnchor.MiddleLeft
             };
-            titleStyle.normal.textColor = new Color(0.88f, 0.94f, 0.92f, 0.95f);
-            GUI.color = Color.white;
-            GUI.Label(new Rect(bx + 12f, by + 5f, 180f, 20f), "PLAYER HP (체력)", titleStyle);
+            TacticalUiSkin.DrawShadowLabel(new Rect(bx + 28f, by + 5f, 60f, 18f), "HEALTH", titleStyle, TacticalUiSkin.TextMuted);
 
             GUIStyle hpNumStyle = new GUIStyle(GUI.skin.label)
             {
-                fontSize = 15,
+                fontSize = 14,
                 fontStyle = FontStyle.Bold,
                 alignment = TextAnchor.MiddleRight
             };
-            hpNumStyle.normal.textColor = hpColor;
-            string hpText = isDead ? "DEAD (0 / 6)" : $"{currentHealth} / {maxHealth}";
-            GUI.Label(new Rect(bx + barPanelW - 132f, by + 4f, 120f, 22f), hpText, hpNumStyle);
+            string hpText = isDead ? "0 / 6" : $"{currentHealth} / {maxHealth}";
+            TacticalUiSkin.DrawShadowLabel(new Rect(bx + barPanelW - 88f, by + 4f, 74f, 20f), hpText, hpNumStyle, hpColor);
 
-            // 6칸 세그먼트 체력바 (1칸 = 적 총격 1발)
-            int segments = Mathf.Max(1, maxHealth);
-            float segStartX = bx + 12f;
-            float segY = by + 30f;
-            float totalSegW = barPanelW - 24f;
-            float gap = 5f;
-            float singleW = (totalSegW - gap * (segments - 1)) / segments;
-
-            for (int i = 0; i < segments; i++)
-            {
-                Rect segRect = new Rect(segStartX + i * (singleW + gap), segY, singleW, 16f);
-                if (i < currentHealth)
-                {
-                    GUI.color = hpColor;
-                    GUI.DrawTexture(segRect, Texture2D.whiteTexture);
-                }
-                else
-                {
-                    GUI.color = new Color(0.22f, 0.25f, 0.26f, 0.45f);
-                    GUI.DrawTexture(segRect, Texture2D.whiteTexture);
-
-                    // 자동 회복 중인 다음 칸을 진행도만큼 채워서 표시
-                    if (i == currentHealth && _regenProgress > 0f && !isDead)
-                    {
-                        GUI.color = new Color(hpColor.r, hpColor.g, hpColor.b, 0.55f);
-                        GUI.DrawTexture(new Rect(segRect.x, segRect.y, segRect.width * _regenProgress, segRect.height), Texture2D.whiteTexture);
-                    }
-                }
-            }
+            // 부드러운 단일 둥근 체력바
+            Rect barRect = new Rect(bx + 14f, by + 29f, barPanelW - 28f, 7f);
+            TacticalUiSkin.DrawProgressBar(barRect, hpRatio, hpColor, new Color(1f, 1f, 1f, 0.11f));
 
             if (!isDead && currentHealth < maxHealth)
             {
                 GUIStyle regenStyle = new GUIStyle(GUI.skin.label)
                 {
                     fontSize = 11,
-                    alignment = TextAnchor.MiddleCenter
+                    alignment = TextAnchor.MiddleLeft
                 };
                 float waitLeft = healthRegenDelay - (Time.time - _lastDamageTime);
                 if (waitLeft > 0f)
                 {
-                    regenStyle.normal.textColor = new Color(0.8f, 0.8f, 0.8f, 0.8f);
-                    GUI.Label(new Rect(bx, by - 20f, barPanelW, 18f), $"교전 이탈 시 체력 회복 ({waitLeft:F1}s)", regenStyle);
+                    TacticalUiSkin.DrawShadowLabel(new Rect(bx + 6f, by - 20f, barPanelW, 18f),
+                        $"회복 대기 {waitLeft:F1}s", regenStyle, TacticalUiSkin.TextMuted);
                 }
                 else
                 {
-                    regenStyle.normal.textColor = new Color(0.35f, 1f, 0.55f, 0.95f);
-                    GUI.Label(new Rect(bx, by - 20f, barPanelW, 18f), "체력 회복 중...", regenStyle);
+                    TacticalUiSkin.DrawShadowLabel(new Rect(bx + 6f, by - 20f, barPanelW, 18f),
+                        "체력 회복 중", regenStyle, TacticalUiSkin.AccentMint);
                 }
             }
 
-            // 3. 사망(6발 피격) 시 화면 중앙 사망 알림 및 부활 안내
+            // 3. 사망(6발 피격) 시 미니멀 시네마틱 오버레이
             if (isDead)
             {
-                GUI.color = new Color(0.08f, 0.01f, 0.01f, 0.72f);
+                GUI.color = new Color(0.02f, 0.01f, 0.015f, 0.65f);
                 GUI.DrawTexture(new Rect(0f, 0f, sw, sh), Texture2D.whiteTexture);
+                TacticalUiSkin.DrawVignette(sw, sh, new Color(0.55f, 0.04f, 0.04f, 0.72f));
+
+                float cardW = Mathf.Min(460f, sw * 0.80f);
+                float cardH = 176f;
+                Rect card = new Rect(cx - cardW * 0.5f, cy - cardH * 0.5f, cardW, cardH);
+                TacticalUiSkin.DrawGlassPanel(card, TacticalUiSkin.GlassDeep, new Color(0.92f, 0.30f, 0.30f, 0.45f));
 
                 GUIStyle deadStyle = new GUIStyle(GUI.skin.label)
                 {
-                    fontSize = 34,
+                    fontSize = 38,
                     fontStyle = FontStyle.Bold,
                     alignment = TextAnchor.MiddleCenter
                 };
-                deadStyle.normal.textColor = new Color(1f, 0.18f, 0.18f, 1f);
-                GUI.color = Color.white;
-                GUI.Label(new Rect(cx - 240f, cy - 55f, 480f, 50f), "YOU DIED (작전 실패)", deadStyle);
+                TacticalUiSkin.DrawShadowLabel(new Rect(card.x, card.y + 22f, card.width, 48f), "KIA", deadStyle, TacticalUiSkin.AccentCoral);
 
                 GUIStyle subStyle = new GUIStyle(GUI.skin.label)
                 {
-                    fontSize = 16,
+                    fontSize = 14,
+                    alignment = TextAnchor.MiddleCenter
+                };
+                TacticalUiSkin.DrawShadowLabel(new Rect(card.x, card.y + 74f, card.width, 24f),
+                    "작전 중 전사  —  6발 피격", subStyle, TacticalUiSkin.TextPrimary);
+
+                GUI.color = new Color(1f, 1f, 1f, 0.10f);
+                GUI.DrawTexture(new Rect(card.x + 36f, card.y + 110f, card.width - 72f, 1f), Texture2D.whiteTexture);
+                GUI.color = Color.white;
+
+                GUIStyle hintStyle = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = 12,
                     fontStyle = FontStyle.Bold,
                     alignment = TextAnchor.MiddleCenter
                 };
-                subStyle.normal.textColor = new Color(0.92f, 0.92f, 0.92f, 0.95f);
-                GUI.Label(new Rect(cx - 240f, cy + 2f, 480f, 32f), "상대 NPC에게 6발 피격되어 쓰러졌습니다. [R] 또는 [Enter] 키로 재시작", subStyle);
+                TacticalUiSkin.DrawShadowLabel(new Rect(card.x, card.y + 124f, card.width, 24f),
+                    "[R] / [Enter]  재시작    ·    [ESC]  메뉴", hintStyle, TacticalUiSkin.AccentAmber);
             }
         }
 
         private void DrawTacticalAmmoHud(float sw, float sh, float cx, float cy)
         {
-            float panelW = 240f;
-            float panelH = 74f;
+            // 우하단 미니멀 다크 글래스 컴팩트 잔탄 카드
+            float panelW = 152f;
+            float panelH = 48f;
             float px = sw - panelW - 26f;
-            float py = sh - panelH - 22f;
+            float py = sh - panelH - 24f;
 
-            GUI.color = new Color(0.03f, 0.05f, 0.06f, 0.78f);
-            GUI.DrawTexture(new Rect(px, py, panelW, panelH), Texture2D.whiteTexture);
+            Color statusColor = TacticalUiSkin.TextPrimary;
+            Color barColor = TacticalUiSkin.AccentMint;
+            if (currentAmmo == 0)
+            {
+                statusColor = TacticalUiSkin.AccentCoral;
+                barColor = TacticalUiSkin.AccentCoral;
+            }
+            else if (currentAmmo <= 8)
+            {
+                statusColor = TacticalUiSkin.AccentAmber;
+                barColor = TacticalUiSkin.AccentAmber;
+            }
 
-            Color statusColor = new Color(0.25f, 0.90f, 0.55f, 0.95f);
-            if (currentAmmo == 0) statusColor = new Color(1f, 0.2f, 0.2f, 0.98f);
-            else if (currentAmmo <= 8) statusColor = new Color(1f, 0.72f, 0.18f, 0.95f);
+            Color rimCol = currentAmmo <= 8
+                ? new Color(barColor.r, barColor.g, barColor.b, 0.40f)
+                : TacticalUiSkin.RimSubtle;
+            TacticalUiSkin.DrawGlassPanel(new Rect(px, py, panelW, panelH), TacticalUiSkin.GlassDark, rimCol);
 
-            GUI.color = statusColor;
-            GUI.DrawTexture(new Rect(px, py, 3f, panelH), Texture2D.whiteTexture);
-
-            GUI.color = new Color(0.75f, 0.82f, 0.80f, 0.9f);
-            GUI.Label(new Rect(px + 12f, py + 6f, 160f, 20f), "FN SCAR-L  5.56x45mm");
+            GUIStyle weaponStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 10,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleLeft
+            };
+            TacticalUiSkin.DrawShadowLabel(new Rect(px + 12f, py + 7f, 56f, 16f), "SCAR-L", weaponStyle, TacticalUiSkin.TextMuted);
 
             GUIStyle ammoStyle = new GUIStyle(GUI.skin.label)
             {
-                fontSize = 20,
+                fontSize = 16,
                 fontStyle = FontStyle.Bold,
                 alignment = TextAnchor.MiddleRight
             };
-            ammoStyle.normal.textColor = statusColor;
-            string ammoText = _isReloading ? "RELOADING..." : $"{currentAmmo:00} / {magazineSize:00}";
-            GUI.color = Color.white;
-            GUI.Label(new Rect(px + 65f, py + 4f, panelW - 75f, 28f), ammoText, ammoStyle);
+            string ammoText = _isReloading ? "RELOAD" : $"{currentAmmo:00}";
+            TacticalUiSkin.DrawShadowLabel(new Rect(px + 54f, py + 4f, _isReloading ? 86f : 56f, 22f), ammoText, ammoStyle, statusColor);
 
-            float barStartX = px + 12f;
-            float barY = py + 34f;
-            float totalBarW = panelW - 24f;
-            float slotW = totalBarW / Mathf.Max(1, magazineSize);
-
-            for (int i = 0; i < magazineSize; i++)
+            if (!_isReloading)
             {
-                bool hasBullet = i < currentAmmo;
-                if (hasBullet)
+                GUIStyle maxStyle = new GUIStyle(GUI.skin.label)
                 {
-                    GUI.color = (i < 8) ? new Color(1f, 0.65f, 0.2f, 0.9f) : statusColor;
-                }
-                else
-                {
-                    GUI.color = new Color(0.2f, 0.25f, 0.25f, 0.35f);
-                }
-                GUI.DrawTexture(new Rect(barStartX + i * slotW, barY, Mathf.Max(2f, slotW - 1.5f), 11f), Texture2D.whiteTexture);
+                    fontSize = 11,
+                    alignment = TextAnchor.MiddleLeft
+                };
+                TacticalUiSkin.DrawShadowLabel(new Rect(px + 112f, py + 7f, 32f, 18f), $"/ {magazineSize}", maxStyle, TacticalUiSkin.TextMuted);
             }
 
-            GUI.color = new Color(0.62f, 0.72f, 0.68f, 0.85f);
-            GUI.Label(new Rect(px + 12f, py + 50f, panelW - 16f, 20f), "[Q/E] 피킹  [R] 장전  [F] 레이저");
+            // 얇은 둥근 탄약 바
+            float ammoRatio = Mathf.Clamp01((float)currentAmmo / Mathf.Max(1, magazineSize));
+            TacticalUiSkin.DrawProgressBar(new Rect(px + 12f, py + 31f, panelW - 24f, 5f), ammoRatio, barColor, new Color(1f, 1f, 1f, 0.10f));
 
             if (!_isReloading && currentAmmo <= 0)
             {
-                GUI.color = new Color(1f, 0.22f, 0.22f, 0.95f);
-                GUI.Label(new Rect(cx - 75f, cy + 42f, 160f, 26f), "[R] 탄창 교체 필요 (0/30)");
-            }
-            else if (!_isReloading && currentAmmo <= 7)
-            {
-                GUI.color = new Color(1f, 0.75f, 0.2f, 0.85f);
-                GUI.Label(new Rect(cx - 55f, cy + 42f, 130f, 24f), $"LOW AMMO ({currentAmmo}/30)");
+                Rect warnPill = new Rect(cx - 64f, cy + 36f, 128f, 24f);
+                TacticalUiSkin.DrawPill(warnPill, new Color(0.08f, 0.02f, 0.02f, 0.80f));
+                GUIStyle warnStyle = new GUIStyle(GUI.skin.label) { fontSize = 11, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
+                TacticalUiSkin.DrawShadowLabel(warnPill, "[R] 재장전", warnStyle, TacticalUiSkin.AccentCoral);
             }
         }
     }
